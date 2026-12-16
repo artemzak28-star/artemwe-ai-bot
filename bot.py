@@ -1,7 +1,9 @@
 import asyncio
+from collections import defaultdict, deque
 import html
 import os
 import re
+import time
 
 import aiohttp
 from aiohttp import web
@@ -16,16 +18,25 @@ PING_INTERVAL = 300       # 5 минут — пока сайт работает
 RETRY_DELAY = 5           # 5 сек — пока сайт упал, пробиваем до восстановления
 DELETE_NOTICE_DELAY = 5   # через сколько секунд удалять плашку о бане из чата
 
+# Настройки склейки сообщений для ловли рекламы по частям
+WINDOW_MAX_MESSAGES = 4   # сколько последних сообщений пользователя учитывать
+WINDOW_MAX_SECONDS = 45   # в пределах скольких секунд склеивать сообщения
+
 ALLOWED_USERNAME = "artemwesh"
 ADMIN_ID: int | None = int(os.getenv("ADMIN_ID")) if os.getenv("ADMIN_ID") else None
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-# Ссылки
+# История последних сообщений: user_history[(chat_id, user_id)] -> deque[(timestamp, text)]
+user_history: dict[tuple[int, int], deque[tuple[float, str]]] = defaultdict(
+    lambda: deque(maxlen=WINDOW_MAX_MESSAGES)
+)
+
+# Ссылки (включая обходы вроде t. me или dot/точка)
 URL_PATTERN = re.compile(
-    r"(https?://|www\.|t\.me/|telegram\.me/|"
-    r"(?<![@\w])[\w-]+\.(?:com|net|org|ru|ua|site|"
+    r"(https?://|www\.|t\s*\.\s*me|telegram\s*\.\s*me|"
+    r"(?<![@\w])[\w-]+\s*\.\s*(?:com|net|org|ru|ua|site|"
     r"online|info|biz|me|io|xyz)(?:/|\b))",
     re.IGNORECASE,
 )
@@ -33,12 +44,13 @@ URL_PATTERN = re.compile(
 # Другие Telegram-упоминания
 MENTION_PATTERN = re.compile(r"(?<![\w])@([a-zA-Z0-9_]{5,})")
 
-# Запрещённые рекламные фразы
+# Запрещённые рекламные фразы (в нижнем регистре)
 AD_WORDS = [
     # Подписки и каналы
     "подпишись",
     "подписывайся",
     "подписывайтесь",
+    "подпишитесь",
     "подписаться",
     "подписка на канал",
     "вступай в канал",
@@ -58,11 +70,15 @@ AD_WORDS = [
     "взаимный пиар",
     "рекламное сотрудничество",
     "предлагаю сотрудничество",
-    # Продажи
+    # Продажи и номера / голда / валюта
     "покупай у меня",
     "покупайте у меня",
     "продаю номера",
     "продам номера",
+    "продаю голду",
+    "продам голду",
+    "за грн",
+    "голду",
     "купить у меня",
     "заказывайте у меня",
     "дешёвые номера",
@@ -89,7 +105,9 @@ AD_WORDS = [
     "перейди по ссылке",
     "жми сюда",
     "нажми сюда",
+    "нажми на",
     "ссылка в профиле",
+    "ссылка в описании",
     "пиши мне в личку",
     "пишите мне в личку",
     "пиши в лс",
@@ -109,24 +127,67 @@ AD_WORDS = [
     "вступайте в группу",
 ]
 
+# Замены частых спецсимволов / цифр на буквы при нормализации
+OBFUSCATION_MAP = str.maketrans({
+    "@": "ш",
+    "$": "s",
+    "0": "о",
+    "3": "з",
+    "1": "и",
+    "!": "и",
+    "+": "т",
+})
+
+
+def normalize_for_spam(text: str) -> str:
+    # Убираем невидимые символы и переводим в нижний регистр
+    cleaned = re.sub(r"[\u200b-\u200f\ufeff]", "", text.lower())
+    cleaned = cleaned.translate(OBFUSCATION_MAP)
+    # Оставляем только буквы, цифры и пробелы
+    cleaned = re.sub(r"[^а-яёa-z0-9\s]+", " ", cleaned)
+    # Сжимаем множественные пробелы
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def collapse_letters(text: str) -> str:
+    # Склеивает разбитые пробелами буквы вроде "п о д п и ш и с ь" -> "подпишись"
+    return re.sub(r"\s+", "", normalize_for_spam(text))
+
 
 def check_spam(text: str) -> bool:
-    lower_text = text.lower()
-
     if URL_PATTERN.search(text):
         return True
 
     mentions = MENTION_PATTERN.findall(text)
-
     for username in mentions:
         if username.lower() != ALLOWED_USERNAME.lower():
             return True
 
+    norm_text = normalize_for_spam(text)
+    collapsed_text = collapse_letters(text)
+
     for word in AD_WORDS:
-        if word in lower_text:
+        norm_word = normalize_for_spam(word)
+        collapsed_word = collapse_letters(word)
+        if (norm_word and norm_word in norm_text) or (
+            collapsed_word and collapsed_word in collapsed_text
+        ):
             return True
 
     return False
+
+
+def get_window_text(chat_id: int, user_id: int, current_text: str) -> str:
+    now = time.monotonic()
+    history = user_history[(chat_id, user_id)]
+
+    # Удаляем старые сообщения за пределами WINDOW_MAX_SECONDS
+    while history and (now - history[0][0]) > WINDOW_MAX_SECONDS:
+        history.popleft()
+
+    history.append((now, current_text))
+    return "\n".join(msg_text for _, msg_text in history)
 
 
 async def delete_later(chat_id: int, message_id: int, delay: int) -> None:
@@ -257,13 +318,15 @@ async def anti_spam(message: Message):
     entities = (message.entities or []) + (message.caption_entities or [])
 
     hidden_link = any(entity.type in ("text_link", "url") for entity in entities)
+    combined_text = get_window_text(message.chat.id, message.from_user.id, text)
 
-    if check_spam(text) or hidden_link:
+    if check_spam(text) or check_spam(combined_text) or hidden_link:
         user = message.from_user
         chat_title = html.escape(message.chat.title or "Без названия")
         user_name = html.escape(user.full_name)
         username_str = f"@{user.username}" if user.username else "нет username"
-        safe_text = html.escape(text)
+        logged_text = combined_text if check_spam(combined_text) and not check_spam(text) else text
+        safe_text = html.escape(logged_text)
 
         try:
             # Удаляем спам-сообщение нарушителя
@@ -274,6 +337,9 @@ async def anti_spam(message: Message):
                 chat_id=message.chat.id,
                 user_id=user.id,
             )
+
+            # Очищаем историю пользователя после бана
+            user_history.pop((message.chat.id, user.id), None)
 
             # Отправляем лог тебе в личку
             if ADMIN_ID:
