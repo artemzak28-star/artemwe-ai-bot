@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 import html
@@ -19,6 +20,12 @@ PING_URL = os.getenv("PING_URL", "https://artemwe-ai-bot.onrender.com/")
 PING_INTERVAL = 300       # 5 минут — пока сайт работает
 RETRY_DELAY = 5           # 5 сек — пока сайт упал, пробиваем до восстановления
 DELETE_NOTICE_DELAY = 5   # через сколько секунд удалять служебные/ответные сообщения из чата
+
+# Настройки хранения счётчика отзывов в GitHub (один файл, перезаписывается на месте)
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
+GITHUB_REPO = os.getenv("GITHUB_REPO", "")                  # например: "patricklabyby-stack/telegram-bot"
+GITHUB_REVIEWS_PATH = os.getenv("GITHUB_REVIEWS_PATH", "reviews_count.json")
+GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main")
 
 # Настройки склейки сообщений для ловли рекламы по частям
 WINDOW_MAX_MESSAGES = 6   # сколько последних сообщений пользователя учитывать
@@ -241,38 +248,154 @@ OBFUSCATION_MAP = str.maketrans({
     "є": "е",
 })
 
+_github_sync_lock = asyncio.Lock()
+
 
 def _today_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
-def load_reviews_state() -> dict:
+def _parse_reviews_payload(raw_data: dict) -> dict:
+    default_state = {"total": 0, "today_date": _today_str(), "today_count": 0}
+    try:
+        total = int(raw_data.get("total", 0))
+        saved_date = str(raw_data.get("today_date", _today_str()))
+        today_count = int(raw_data.get("today_count", 0))
+        if saved_date != _today_str():
+            today_count = 0
+            saved_date = _today_str()
+        return {
+            "total": max(0, total),
+            "today_date": saved_date,
+            "today_count": max(0, today_count),
+        }
+    except Exception:
+        return default_state
+
+
+def load_local_reviews_state() -> dict:
     default_state = {"total": 0, "today_date": _today_str(), "today_count": 0}
     if not os.path.exists(REVIEWS_FILE):
         return default_state
     try:
         with open(REVIEWS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        total = int(data.get("total", 0))
-        saved_date = str(data.get("today_date", _today_str()))
-        today_count = int(data.get("today_count", 0))
-        if saved_date != _today_str():
-            today_count = 0
-            saved_date = _today_str()
-        return {"total": max(0, total), "today_date": saved_date, "today_count": max(0, today_count)}
+        return _parse_reviews_payload(data)
     except Exception:
         return default_state
 
 
-def save_reviews_state(state: dict) -> None:
+def save_local_reviews_state(state: dict) -> None:
     try:
         with open(REVIEWS_FILE, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
     except Exception as err:
-        print("Не удалось сохранить счётчик отзывов:", err)
+        print("Не удалось сохранить локальный счётчик отзывов:", err)
 
 
-reviews_state = load_reviews_state()
+def _github_enabled() -> bool:
+    return bool(GITHUB_TOKEN and GITHUB_REPO and GITHUB_REVIEWS_PATH)
+
+
+def _github_headers() -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+async def load_reviews_from_github() -> dict | None:
+    if not _github_enabled():
+        return None
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{GITHUB_REVIEWS_PATH}"
+    params = {"ref": GITHUB_BRANCH}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                url,
+                headers=_github_headers(),
+                params=params,
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
+                if resp.status == 404:
+                    return None
+                if resp.status != 200:
+                    body = await resp.text()
+                    print(f"⚠️ GitHub GET {resp.status}: {body[:200]}")
+                    return None
+                payload = await resp.json()
+                encoded = payload.get("content", "")
+                if not encoded:
+                    return None
+                decoded = base64.b64decode(encoded).decode("utf-8")
+                parsed = _parse_reviews_payload(json.loads(decoded))
+                print(f"📥 Загружен счётчик отзывов из GitHub ({GITHUB_REVIEWS_PATH}): {parsed['total']}")
+                return parsed
+    except Exception as err:
+        print("⚠️ Ошибка чтения отзывов из GitHub:", err)
+        return None
+
+
+async def sync_reviews_to_github(state: dict) -> None:
+    if not _github_enabled():
+        return
+
+    async with _github_sync_lock:
+        url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{GITHUB_REVIEWS_PATH}"
+        content_str = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+        content_b64 = base64.b64encode(content_str.encode("utf-8")).decode("ascii")
+
+        try:
+            async with aiohttp.ClientSession() as session:
+                sha: str | None = None
+                async with session.get(
+                    url,
+                    headers=_github_headers(),
+                    params={"ref": GITHUB_BRANCH},
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as get_resp:
+                    if get_resp.status == 200:
+                        existing = await get_resp.json()
+                        sha = existing.get("sha")
+                    elif get_resp.status != 404:
+                        err_text = await get_resp.text()
+                        print(f"⚠️ GitHub SHA lookup {get_resp.status}: {err_text[:200]}")
+                        return
+
+                body: dict[str, str] = {
+                    "message": f"Update reviews count: {state['total']}",
+                    "content": content_b64,
+                    "branch": GITHUB_BRANCH,
+                }
+                if sha:
+                    body["sha"] = sha
+
+                async with session.put(
+                    url,
+                    headers=_github_headers(),
+                    json=body,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as put_resp:
+                    if put_resp.status in (200, 201):
+                        print(f"☁️ Обновлён файл {GITHUB_REVIEWS_PATH} на GitHub: {state['total']}")
+                    else:
+                        put_err = await put_resp.text()
+                        print(f"⚠️ GitHub PUT {put_resp.status}: {put_err[:200]}")
+        except Exception as err:
+            print("⚠️ Ошибка записи отзывов в GitHub:", err)
+
+
+def _schedule_github_sync() -> None:
+    snapshot = dict(reviews_state)
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(sync_reviews_to_github(snapshot))
+    except RuntimeError:
+        pass
+
+
+reviews_state = load_local_reviews_state()
 
 
 def sync_today_counter() -> None:
@@ -280,7 +403,8 @@ def sync_today_counter() -> None:
     if reviews_state.get("today_date") != today:
         reviews_state["today_date"] = today
         reviews_state["today_count"] = 0
-        save_reviews_state(reviews_state)
+        save_local_reviews_state(reviews_state)
+        _schedule_github_sync()
 
 
 def add_review_count(delta: int = 1) -> dict:
@@ -288,14 +412,16 @@ def add_review_count(delta: int = 1) -> dict:
     reviews_state["total"] = max(0, int(reviews_state.get("total", 0)) + delta)
     if delta > 0:
         reviews_state["today_count"] = max(0, int(reviews_state.get("today_count", 0)) + delta)
-    save_reviews_state(reviews_state)
+    save_local_reviews_state(reviews_state)
+    _schedule_github_sync()
     return reviews_state
 
 
 def set_review_total(new_total: int) -> dict:
     sync_today_counter()
     reviews_state["total"] = max(0, new_total)
-    save_reviews_state(reviews_state)
+    save_local_reviews_state(reviews_state)
+    _schedule_github_sync()
     return reviews_state
 
 
@@ -641,6 +767,14 @@ async def anti_spam(message: Message):
 
 
 async def main():
+    global reviews_state
+    gh_state = await load_reviews_from_github()
+    if gh_state is not None:
+        reviews_state = gh_state
+        save_local_reviews_state(reviews_state)
+    elif _github_enabled():
+        await sync_reviews_to_github(reviews_state)
+
     runner = await start_web_server()
     ping_task = asyncio.create_task(
         auto_ping_loop(PING_URL, PING_INTERVAL, RETRY_DELAY)
