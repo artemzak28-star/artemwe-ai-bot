@@ -18,7 +18,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬ_ТОКЕН")
 PING_URL = os.getenv("PING_URL", "https://artemwe-ai-bot.onrender.com/")
 PING_INTERVAL = 300       # 5 минут — пока сайт работает
 RETRY_DELAY = 5           # 5 сек — пока сайт упал, пробиваем до восстановления
-DELETE_NOTICE_DELAY = 5   # через сколько секунд удалять плашку о бане из чата
+DELETE_NOTICE_DELAY = 5   # через сколько секунд удалять служебные/ответные сообщения из чата
 
 # Настройки склейки сообщений для ловли рекламы по частям
 WINDOW_MAX_MESSAGES = 6   # сколько последних сообщений пользователя учитывать
@@ -53,8 +53,8 @@ REVIEW_PATTERNS = [
     r"(?:^|\s)\+?відгук(?:\s|$|[!.,:])",
     r"спасибо\s+за\s+(?:номер|сим|акк|голду|помощь|сделку)",
     r"дякую\s+за\s+(?:номер|сим|акк|голду|помощь|угоду)",
-    r"(?:всё|все)\s+(?:чётко|четко|супер|отлично|быстро|топ)",
-    r"(?:купил|взял|оформил)\s+(?:номер|сим|голду)\s*[,!.]*\s*(?:всё|все)?\s*(?:чётко|четко|супер|отлично|быстро)?",
+    r"(?:всё|все)\s+(?:прекрасно|чётко|четко|чотко|супер|отлично|быстро|топ|круто)",
+    r"(?:купил|взял|оформил)\s+(?:номер|сим|акк|голду)\s*[,!.]*\s*(?:всё|все)?\s*(?:прекрасно|чётко|четко|чотко|супер|отлично|быстро|круто)?",
     r"рекомендую\s+(?:магазин|сервис|продавца|бота)",
 ]
 
@@ -456,6 +456,7 @@ async def cmd_start(message: Message):
         await message.answer(
             "🛡 <b>Здравствуйте! Я Number Store | AntiSpam.</b>\n\n"
             f"Админ-уведомления подключены (ID: <code>{ADMIN_ID}</code>).\n"
+            "• Напиши <b>Отзыв</b> или <b>сколько отзывов</b> — покажу статистику.\n"
             "• Напиши <b>+отзыв</b> или <b>-отзыв</b> — изменить счётчик.\n"
             "• Команда <code>/set_reviews число</code> — задать точное число.",
             parse_mode="HTML",
@@ -466,6 +467,13 @@ async def cmd_start(message: Message):
             "Я защищаю чаты от рекламы, ссылок и спама.",
             parse_mode="HTML",
         )
+
+
+@dp.message(Command("reviews"))
+async def cmd_reviews(message: Message):
+    if message.chat.type != ChatType.PRIVATE or not _is_admin_user(message):
+        return
+    await message.answer(format_reviews_chat_message(), parse_mode="HTML")
 
 
 @dp.message(Command("add_review"))
@@ -490,7 +498,7 @@ async def cmd_set_reviews(message: Message):
         return
     parts = (message.text or "").strip().split(maxsplit=1)
     if len(parts) < 2 or not parts[1].isdigit():
-        await message.answer("Укажи число: <code>/set_reviews 25</code>", parse_mode="HTML")
+        await message.answer("Укажи число: <code>/set_reviews 54</code>", parse_mode="HTML")
         return
     set_review_total(int(parts[1]))
     await message.answer(f"💾 Счётчик обновлён.\n\n{format_reviews_chat_message()}", parse_mode="HTML")
@@ -507,8 +515,8 @@ async def delete_kick_service_message(message: Message):
             pass
 
 
-# 3. Личные сообщения админа
-@dp.message(F.chat.type == ChatType.PRIVATE)
+# 3. Личные сообщения админа (не перехватываем команды с "/")
+@dp.message(F.chat.type == ChatType.PRIVATE, ~F.text.startswith("/"))
 async def private_admin_handler(message: Message):
     global ADMIN_ID
     if not _is_admin_user(message) or not message.from_user:
@@ -516,7 +524,9 @@ async def private_admin_handler(message: Message):
     ADMIN_ID = message.from_user.id
 
     raw_text = (message.text or "").strip().lower()
-    if raw_text in ("+отзыв", "+відгук"):
+    if raw_text in ("отзыв", "відгук", "сколько отзывов", "скільки відгуків"):
+        await message.answer(format_reviews_chat_message(), parse_mode="HTML")
+    elif raw_text in ("+отзыв", "+відгук"):
         add_review_count(1)
         await message.answer(f"✅ +1 отзыв засчитан.\n\n{format_reviews_chat_message()}", parse_mode="HTML")
     elif raw_text in ("-отзыв", "-відгук"):
@@ -557,12 +567,13 @@ async def anti_spam(message: Message):
         await message.answer(format_reviews_chat_message(), parse_mode="HTML")
         return
 
-    # Если это отзыв — не удаляем, прибавляем +1 и пишем прямо в группе сколько отзывов
+    # Если это отзыв — не удаляем отзыв клиента, прибавляем +1,
+    # пишем благодарность и удаляем её через DELETE_NOTICE_DELAY (5 сек)
     if is_review(text):
         add_review_count(1)
-        await message.answer(
-            f"⭐ Отзыв засчитан! {format_reviews_chat_message()}",
-            parse_mode="HTML",
+        thanks_msg = await message.answer("Спасибо за отзыв!\n\nSIMStore24Bot ❤️")
+        asyncio.create_task(
+            delete_later(message.chat.id, thanks_msg.message_id, DELETE_NOTICE_DELAY)
         )
         return
 
