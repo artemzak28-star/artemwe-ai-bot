@@ -4,6 +4,7 @@ import os
 import re
 
 import aiohttp
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
 from aiogram.filters import CommandStart
@@ -136,6 +137,22 @@ async def delete_later(chat_id: int, message_id: int, delay: int) -> None:
         pass
 
 
+async def handle_health(request: web.Request) -> web.Response:
+    return web.Response(text="OK")
+
+
+async def start_web_server() -> web.AppRunner:
+    app = web.Application()
+    app.router.add_get("/", handle_health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", 10000))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"🌍 Веб-сервер запущен на порту {port}")
+    return runner
+
+
 async def check_site_alive(session: aiohttp.ClientSession, url: str) -> tuple[bool, str]:
     try:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
@@ -158,7 +175,10 @@ async def auto_ping_loop(url: str, interval: int, retry_delay: int) -> None:
 
             if is_ok:
                 if site_was_down:
-                    print(f"✅ Сайт {url} снова работает ({info}) после {fail_streak} неудачных попыток! Возвращаюсь к пингу раз в {interval // 60} мин.")
+                    print(
+                        f"✅ Сайт {url} снова работает ({info}) после {fail_streak} "
+                        f"неудачных попыток! Возвращаюсь к пингу раз в {interval // 60} мин."
+                    )
                 else:
                     print(f"🌐 Сайт {url} в норме ({info}). Следующий пинг через {interval} сек.")
                 site_was_down = False
@@ -167,7 +187,10 @@ async def auto_ping_loop(url: str, interval: int, retry_delay: int) -> None:
             else:
                 site_was_down = True
                 fail_streak += 1
-                print(f"🚨 Сайт {url} недоступен ({info}). Попытка восстановления #{fail_streak} через {retry_delay} сек...")
+                print(
+                    f"🚨 Сайт {url} недоступен ({info}). "
+                    f"Попытка восстановления #{fail_streak} через {retry_delay} сек..."
+                )
                 await asyncio.sleep(retry_delay)
 
 
@@ -284,6 +307,7 @@ async def anti_spam(message: Message):
 
 
 async def main():
+    runner = await start_web_server()
     ping_task = asyncio.create_task(
         auto_ping_loop(PING_URL, PING_INTERVAL, RETRY_DELAY)
     )
@@ -293,6 +317,7 @@ async def main():
     finally:
         ping_task.cancel()
         await asyncio.gather(ping_task, return_exceptions=True)
+        await runner.cleanup()
 
 
 if __name__ == "__main__":
