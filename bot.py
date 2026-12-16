@@ -47,7 +47,7 @@ URL_PATTERN = re.compile(
 # Другие Telegram-упоминания
 MENTION_PATTERN = re.compile(r"(?<![\w])@([a-zA-Z0-9_]{5,})")
 
-# Фразы и слова, по которым сообщение в группе распознаётся как отзыв (не удаляется!)
+# Фразы и слова, по которым сообщение распознаётся как отзыв (не удаляется!)
 REVIEW_PATTERNS = [
     r"(?:^|\s)\+?отзыв(?:\s|$|[!.,:])",
     r"(?:^|\s)\+?відгук(?:\s|$|[!.,:])",
@@ -56,6 +56,15 @@ REVIEW_PATTERNS = [
     r"(?:всё|все)\s+(?:чётко|четко|супер|отлично|быстро|топ)",
     r"(?:купил|взял|оформил)\s+(?:номер|сим|голду)\s*[,!.]*\s*(?:всё|все)?\s*(?:чётко|четко|супер|отлично|быстро)?",
     r"рекомендую\s+(?:магазин|сервис|продавца|бота)",
+]
+
+# Запросы в чате/личке, на которые бот просто отвечает текущим числом отзывов
+COUNT_QUERY_PATTERNS = [
+    r"^\s*/?отзыв\s*$",
+    r"^\s*/?відгук\s*$",
+    r"^\s*/?reviews\s*$",
+    r"сколько\s+отзывов",
+    r"скільки\s+відгуків",
 ]
 
 # Запрещённые рекламные фразы и слова (RU + UA + EN + транслит)
@@ -290,13 +299,19 @@ def set_review_total(new_total: int) -> dict:
     return reviews_state
 
 
-def format_reviews_report() -> str:
+def format_reviews_chat_message() -> str:
     sync_today_counter()
     return (
-        "⭐ <b>Статистика отзывов</b>\n\n"
-        f"Всего отзывов: <b>{reviews_state['total']}</b>\n"
-        f"Сегодня: <b>{reviews_state['today_count']}</b>"
+        f"⭐ Всего отзывов: <b>{reviews_state['total']}</b> "
+        f"(сегодня: <b>{reviews_state['today_count']}</b>)"
     )
+
+
+def is_count_query(text: str) -> bool:
+    lower = text.lower().strip()
+    if not lower or URL_PATTERN.search(text):
+        return False
+    return any(re.search(pattern, lower) for pattern in COUNT_QUERY_PATTERNS)
 
 
 def is_review(text: str) -> bool:
@@ -441,8 +456,7 @@ async def cmd_start(message: Message):
         await message.answer(
             "🛡 <b>Здравствуйте! Я Number Store | AntiSpam.</b>\n\n"
             f"Админ-уведомления подключены (ID: <code>{ADMIN_ID}</code>).\n"
-            "• Напиши <b>Отзыв</b> — покажу количество отзывов.\n"
-            "• Напиши <b>+отзыв</b> или <b>-отзыв</b> — изменить счётчик вручную.\n"
+            "• Напиши <b>+отзыв</b> или <b>-отзыв</b> — изменить счётчик.\n"
             "• Команда <code>/set_reviews число</code> — задать точное число.",
             parse_mode="HTML",
         )
@@ -454,19 +468,12 @@ async def cmd_start(message: Message):
         )
 
 
-@dp.message(Command("reviews"))
-async def cmd_reviews(message: Message):
-    if message.chat.type != ChatType.PRIVATE or not _is_admin_user(message):
-        return
-    await message.answer(format_reviews_report(), parse_mode="HTML")
-
-
 @dp.message(Command("add_review"))
 async def cmd_add_review(message: Message):
     if message.chat.type != ChatType.PRIVATE or not _is_admin_user(message):
         return
     add_review_count(1)
-    await message.answer(f"✅ Засчитан +1 отзыв.\n\n{format_reviews_report()}", parse_mode="HTML")
+    await message.answer(f"✅ Засчитан +1 отзыв.\n\n{format_reviews_chat_message()}", parse_mode="HTML")
 
 
 @dp.message(Command("del_review"))
@@ -474,7 +481,7 @@ async def cmd_del_review(message: Message):
     if message.chat.type != ChatType.PRIVATE or not _is_admin_user(message):
         return
     add_review_count(-1)
-    await message.answer(f"➖ Убран 1 отзыв.\n\n{format_reviews_report()}", parse_mode="HTML")
+    await message.answer(f"➖ Убран 1 отзыв.\n\n{format_reviews_chat_message()}", parse_mode="HTML")
 
 
 @dp.message(Command("set_reviews"))
@@ -486,7 +493,7 @@ async def cmd_set_reviews(message: Message):
         await message.answer("Укажи число: <code>/set_reviews 25</code>", parse_mode="HTML")
         return
     set_review_total(int(parts[1]))
-    await message.answer(f"💾 Счётчик обновлён.\n\n{format_reviews_report()}", parse_mode="HTML")
+    await message.answer(f"💾 Счётчик обновлён.\n\n{format_reviews_chat_message()}", parse_mode="HTML")
 
 
 # 2. Удаление системного сообщения «Number Store | AntiSpam исключил(а) ...»
@@ -500,7 +507,7 @@ async def delete_kick_service_message(message: Message):
             pass
 
 
-# 3. Личные сообщения админа (быстрые команды по отзывам)
+# 3. Личные сообщения админа
 @dp.message(F.chat.type == ChatType.PRIVATE)
 async def private_admin_handler(message: Message):
     global ADMIN_ID
@@ -509,17 +516,15 @@ async def private_admin_handler(message: Message):
     ADMIN_ID = message.from_user.id
 
     raw_text = (message.text or "").strip().lower()
-    if raw_text in ("отзыв", "відгук", "/отзыв", "/відгук"):
-        await message.answer(format_reviews_report(), parse_mode="HTML")
-    elif raw_text in ("+отзыв", "+відгук"):
+    if raw_text in ("+отзыв", "+відгук"):
         add_review_count(1)
-        await message.answer(f"✅ +1 отзыв засчитан.\n\n{format_reviews_report()}", parse_mode="HTML")
+        await message.answer(f"✅ +1 отзыв засчитан.\n\n{format_reviews_chat_message()}", parse_mode="HTML")
     elif raw_text in ("-отзыв", "-відгук"):
         add_review_count(-1)
-        await message.answer(f"➖ -1 отзыв убран.\n\n{format_reviews_report()}", parse_mode="HTML")
+        await message.answer(f"➖ -1 отзыв убран.\n\n{format_reviews_chat_message()}", parse_mode="HTML")
 
 
-# 4. Основной антиспам-фильтр и автоучёт отзывов в группах
+# 4. Основной антиспам-фильтр и подсчёт отзывов прямо в группе
 @dp.message()
 async def anti_spam(message: Message):
     if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
@@ -547,28 +552,18 @@ async def anti_spam(message: Message):
     if not text:
         return
 
-    # Сначала проверяем, не отзыв ли это — отзывы не удаляем и не баним
+    # Если написали "отзыв" / "сколько отзывов" — просто отвечаем в группе текущим числом
+    if is_count_query(text):
+        await message.answer(format_reviews_chat_message(), parse_mode="HTML")
+        return
+
+    # Если это отзыв — не удаляем, прибавляем +1 и пишем прямо в группе сколько отзывов
     if is_review(text):
         add_review_count(1)
-        user = message.from_user
-        chat_title = html.escape(message.chat.title or "Без названия")
-        user_name = html.escape(user.full_name)
-        username_str = f"@{user.username}" if user.username else "нет username"
-        safe_text = html.escape(text)
-        if ADMIN_ID:
-            try:
-                await bot.send_message(
-                    chat_id=ADMIN_ID,
-                    text=(
-                        f"⭐ <b>Новый отзыв (#{reviews_state['total']})</b>\n\n"
-                        f"<b>Чат:</b> {chat_title}\n"
-                        f"<b>От кого:</b> {user_name} ({username_str})\n\n"
-                        f"<b>Текст:</b>\n<blockquote>{safe_text}</blockquote>"
-                    ),
-                    parse_mode="HTML",
-                )
-            except Exception as review_log_err:
-                print("Не удалось отправить уведомление об отзыве:", review_log_err)
+        await message.answer(
+            f"⭐ Отзыв засчитан! {format_reviews_chat_message()}",
+            parse_mode="HTML",
+        )
         return
 
     member = await bot.get_chat_member(message.chat.id, message.from_user.id)
