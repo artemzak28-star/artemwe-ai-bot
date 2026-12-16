@@ -1,21 +1,20 @@
 
 import asyncio
 import re
+import os
 
 from aiogram import Bot, Dispatcher
 from aiogram.types import Message
 from aiogram.enums import ChatType
 
-# Токен от BotFather
-BOT_TOKEN = "ВСТАВЬ_СЮДА_ТОКЕН"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬ_ТОКЕН")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-# Разрешённое упоминание
 ALLOWED_USERNAME = "artemwesh"
 
-# Поиск ссылок
+# Ссылки
 URL_PATTERN = re.compile(
     r"(https?://|www\.|t\.me/|telegram\.me/|"
     r"(?<![@\w])[\w-]+\.(?:com|net|org|ru|ua|site|"
@@ -23,27 +22,96 @@ URL_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# Другие упоминания Telegram
+# Другие Telegram-упоминания
 MENTION_PATTERN = re.compile(
     r"(?<![\w])@([a-zA-Z0-9_]{5,})"
 )
 
-# Рекламные фразы
+# Запрещённые рекламные фразы
 AD_WORDS = [
+    # Подписки и каналы
+    "подпишись",
+    "подписывайся",
     "подписывайтесь",
+    "подписаться",
+    "подписка на канал",
+    "вступай в канал",
     "вступайте в канал",
+    "заходи в канал",
     "мой канал",
     "наш канал",
+    "мой телеграм",
+    "телеграм канал",
+    "новый канал",
+
+    # Реклама и продвижение
     "реклама",
-    "накрутка",
+    "рекламирую",
+    "продвижение",
+    "пиар",
+    "пропиарь",
+    "взаимный пиар",
+    "рекламное сотрудничество",
+    "предлагаю сотрудничество",
+
+    # Продажи
+    "покупай у меня",
+    "покупайте у меня",
+    "продаю номера",
+    "продам номера",
+    "купить у меня",
+    "заказывайте у меня",
+    "дешёвые номера",
+    "дешевые номера",
+    "лучшие цены",
+    "принимаю заказы",
+
+    # Заработок
     "заработок",
+    "лёгкие деньги",
+    "легкие деньги",
+    "быстрый доход",
+    "пассивный доход",
+    "ищу партнёров",
+    "ищу партнеров",
+    "набор команды",
+
+    # Накрутка
+    "накрутка",
+    "накручу подписчиков",
+    "подписчики недорого",
+    "лайки недорого",
+    "просмотры недорого",
+
+    # Призывы перейти
     "переходи по ссылке",
-    "купить подписчиков",
-    "продвижение канала"
+    "перейди по ссылке",
+    "жми сюда",
+    "нажми сюда",
+    "ссылка в профиле",
+    "пиши мне в личку",
+    "пишите мне в личку",
+    "пиши в лс",
+    "пишите в лс",
+    "всем в лс",
+    "подробности в лс",
+
+    # Другие
+    "розыгрыш",
+    "конкурс репостов",
+    "бесплатные подарки",
+    "промокод",
+    "реферальная ссылка",
+    "реферальная программа",
+    "приглашаю в группу",
+    "приглашаю в чат",
+    "вступай в группу",
+    "вступайте в группу",
 ]
 
-
 def check_spam(text):
+    lower_text = text.lower()
+
     if URL_PATTERN.search(text):
         return True
 
@@ -52,8 +120,6 @@ def check_spam(text):
     for username in mentions:
         if username.lower() != ALLOWED_USERNAME:
             return True
-
-    lower_text = text.lower()
 
     for word in AD_WORDS:
         if word in lower_text:
@@ -74,12 +140,12 @@ async def anti_spam(message: Message):
     if not message.from_user:
         return
 
-    # Не проверяем администраторов
     member = await bot.get_chat_member(
         message.chat.id,
         message.from_user.id
     )
 
+    # Администраторы не проверяются
     if member.status in ("creator", "administrator"):
         return
 
@@ -88,7 +154,6 @@ async def anti_spam(message: Message):
     if not text:
         return
 
-    # Проверяем скрытые ссылки
     entities = (
         message.entities or []
     ) + (
@@ -101,7 +166,6 @@ async def anti_spam(message: Message):
     )
 
     if check_spam(text) or hidden_link:
-
         try:
             await message.delete()
 
@@ -113,7 +177,7 @@ async def anti_spam(message: Message):
             await message.answer(
                 "🚫 РЕКЛАМА ЗАПРЕЩЕНА!\n\n"
                 f"Пользователь {message.from_user.full_name} "
-                "заблокирован."
+                "заблокирован за рекламу."
             )
 
         except Exception as error:
