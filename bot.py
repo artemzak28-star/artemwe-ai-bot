@@ -11,13 +11,11 @@ from aiogram.types import Message
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬ_ТОКЕН")
 PING_URL = os.getenv("PING_URL", "https://artemwe-ai-bot.onrender.com/")
-PING_INTERVAL = 300       # 5 минут
-RETRY_DELAY = 5           # пауза между попытками пинга при ошибке
+PING_INTERVAL = 300       # 5 минут — пока сайт работает
+RETRY_DELAY = 5           # 5 сек — пока сайт упал, пробиваем до восстановления
 DELETE_NOTICE_DELAY = 5   # через сколько секунд удалять плашку о бане из чата
 
 ALLOWED_USERNAME = "artemwesh"
-# Можно указать свой числовой Telegram ID в env или прямо здесь (например, 123456789),
-# чтобы логи приходили сразу даже до первого нажатия /start после перезапуска:
 ADMIN_ID: int | None = int(os.getenv("ADMIN_ID")) if os.getenv("ADMIN_ID") else None
 
 bot = Bot(token=BOT_TOKEN)
@@ -138,29 +136,39 @@ async def delete_later(chat_id: int, message_id: int, delay: int) -> None:
         pass
 
 
-async def ping_until_success(session: aiohttp.ClientSession, url: str) -> None:
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                if 200 <= resp.status < 400:
-                    print(f"🌐 Пинг успешен ({resp.status}) с попытки #{attempt}: {url}")
-                    return
-                print(f"⚠️ Неуспешный статус {resp.status} (попытка #{attempt}) для {url}, пробую снова...")
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            print(f"⚠️ Не удалось зайти на {url} (попытка #{attempt}): {error}. Пробую снова...")
-
-        await asyncio.sleep(RETRY_DELAY)
+async def check_site_alive(session: aiohttp.ClientSession, url: str) -> tuple[bool, str]:
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            if 200 <= resp.status < 400:
+                return True, f"HTTP {resp.status}"
+            return False, f"HTTP {resp.status}"
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        return False, str(error)
 
 
-async def auto_ping_loop(url: str, interval: int) -> None:
+async def auto_ping_loop(url: str, interval: int, retry_delay: int) -> None:
+    site_was_down = False
+    fail_streak = 0
+
     async with aiohttp.ClientSession() as session:
         while True:
-            await ping_until_success(session, url)
-            await asyncio.sleep(interval)
+            is_ok, info = await check_site_alive(session, url)
+
+            if is_ok:
+                if site_was_down:
+                    print(f"✅ Сайт {url} снова работает ({info}) после {fail_streak} неудачных попыток! Возвращаюсь к пингу раз в {interval // 60} мин.")
+                else:
+                    print(f"🌐 Сайт {url} в норме ({info}). Следующий пинг через {interval} сек.")
+                site_was_down = False
+                fail_streak = 0
+                await asyncio.sleep(interval)
+            else:
+                site_was_down = True
+                fail_streak += 1
+                print(f"🚨 Сайт {url} недоступен ({info}). Попытка восстановления #{fail_streak} через {retry_delay} сек...")
+                await asyncio.sleep(retry_delay)
 
 
 # 1. Команда /start в личных сообщениях
@@ -276,7 +284,9 @@ async def anti_spam(message: Message):
 
 
 async def main():
-    ping_task = asyncio.create_task(auto_ping_loop(PING_URL, PING_INTERVAL))
+    ping_task = asyncio.create_task(
+        auto_ping_loop(PING_URL, PING_INTERVAL, RETRY_DELAY)
+    )
     print("🛡 Number Store AntiSpam запущен!")
     try:
         await dp.start_polling(bot)
