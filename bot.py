@@ -23,7 +23,7 @@ DELETE_NOTICE_DELAY = 5   # через сколько секунд удалят�
 
 # Настройки хранения счётчика отзывов в GitHub (один файл, перезаписывается на месте)
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
-GITHUB_REPO = os.getenv("GITHUB_REPO", "")                  # например: "patricklabyby-stack/telegram-bot"
+GITHUB_REPO = os.getenv("GITHUB_REPO", "")                  # например: "artemzak28-star/artemwe-ai-bot"
 GITHUB_REVIEWS_PATH = os.getenv("GITHUB_REVIEWS_PATH", "reviews_count.json")
 GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main")
 
@@ -51,15 +51,18 @@ URL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Другие Telegram-упоминания
-MENTION_PATTERN = re.compile(r"(?<![\w])@([a-zA-Z0-9_]{5,})")
+# Любые @упоминания (включая короткие и с цифрами/подчёркиваниями)
+MENTION_PATTERN = re.compile(r"(?<![\w])@([a-zA-Z0-9_]{2,})")
+
+# Любые #хештеги (латиница, кириллица, цифры, _)
+HASHTAG_PATTERN = re.compile(r"#([\wа-яА-ЯёЁіІїЇєЄ]{1,})")
 
 # Фразы и слова, по которым сообщение распознаётся как отзыв (не удаляется!)
 REVIEW_PATTERNS = [
     r"(?:^|\s)\+?отзыв(?:\s|$|[!.,:])",
     r"(?:^|\s)\+?відгук(?:\s|$|[!.,:])",
-    r"спасибо\s+за\s+(?:номер|сим|акк|голду|помощь|сделку)",
-    r"дякую\s+за\s+(?:номер|сим|акк|голду|помощь|угоду)",
+    r"спасибо\s+за\s+(?:отзыв|номер|сим|акк|голду|помощь|сделку|сервис|бота)",
+    r"дякую\s+за\s+(?:відгук|номер|сим|акк|голду|помощь|угоду|сервіс|бота)",
     r"(?:всё|все)\s+(?:прекрасно|чётко|четко|чотко|супер|отлично|быстро|топ|круто)",
     r"(?:купил|взял|оформил)\s+(?:номер|сим|акк|голду)\s*[,!.]*\s*(?:всё|все)?\s*(?:прекрасно|чётко|четко|чотко|супер|отлично|быстро|круто)?",
     r"рекомендую\s+(?:магазин|сервис|продавца|бота)",
@@ -440,16 +443,6 @@ def is_count_query(text: str) -> bool:
     return any(re.search(pattern, lower) for pattern in COUNT_QUERY_PATTERNS)
 
 
-def is_review(text: str) -> bool:
-    lower = text.lower().strip()
-    if not lower:
-        return False
-    # Не считаем отзывом сообщения с явными внешними ссылками
-    if URL_PATTERN.search(text):
-        return False
-    return any(re.search(pattern, lower) for pattern in REVIEW_PATTERNS)
-
-
 def normalize_for_spam(text: str) -> str:
     cleaned = re.sub(r"[\u200b-\u200f\ufeff]", "", text.lower())
     cleaned = cleaned.translate(OBFUSCATION_MAP)
@@ -462,10 +455,18 @@ def collapse_letters(text: str) -> str:
     return re.sub(r"\s+", "", normalize_for_spam(text))
 
 
-def check_spam(text: str) -> bool:
+def check_spam(text: str, entities: list | None = None) -> bool:
     if URL_PATTERN.search(text):
         return True
 
+    if entities and any(getattr(entity, "type", None) in ("text_link", "url") for entity in entities):
+        return True
+
+    # Любой хештег (#...) в сообщении обычного участника считаем рекламным/промо-маркером
+    if HASHTAG_PATTERN.search(text):
+        return True
+
+    # Любое @упоминание, кроме разрешённого админа
     mentions = MENTION_PATTERN.findall(text)
     for username in mentions:
         if username.lower() != ALLOWED_USERNAME.lower():
@@ -483,6 +484,16 @@ def check_spam(text: str) -> bool:
             return True
 
     return False
+
+
+def is_review(text: str, entities: list | None = None) -> bool:
+    lower = text.lower().strip()
+    if not lower:
+        return False
+    # Никогда не засчитываем как отзыв сообщения с признаками спама, ссылок, # и @
+    if check_spam(text, entities):
+        return False
+    return any(re.search(pattern, lower) for pattern in REVIEW_PATTERNS)
 
 
 def get_window_text(chat_id: int, user_id: int, current_text: str) -> str:
@@ -624,7 +635,7 @@ async def cmd_set_reviews(message: Message):
         return
     parts = (message.text or "").strip().split(maxsplit=1)
     if len(parts) < 2 or not parts[1].isdigit():
-        await message.answer("Укажи число: <code>/set_reviews 54</code>", parse_mode="HTML")
+        await message.answer("Укажи число: <code>/set_reviews 55</code>", parse_mode="HTML")
         return
     set_review_total(int(parts[1]))
     await message.answer(f"💾 Счётчик обновлён.\n\n{format_reviews_chat_message()}", parse_mode="HTML")
@@ -693,16 +704,6 @@ async def anti_spam(message: Message):
         await message.answer(format_reviews_chat_message(), parse_mode="HTML")
         return
 
-    # Если это отзыв — не удаляем отзыв клиента, прибавляем +1,
-    # пишем благодарность и удаляем её через DELETE_NOTICE_DELAY (5 сек)
-    if is_review(text):
-        add_review_count(1)
-        thanks_msg = await message.answer("Спасибо за отзыв!\n\nSIMStore24Bot ❤️")
-        asyncio.create_task(
-            delete_later(message.chat.id, thanks_msg.message_id, DELETE_NOTICE_DELAY)
-        )
-        return
-
     member = await bot.get_chat_member(message.chat.id, message.from_user.id)
 
     # Администраторы не проверяются
@@ -710,32 +711,25 @@ async def anti_spam(message: Message):
         return
 
     entities = (message.entities or []) + (message.caption_entities or [])
-
-    hidden_link = any(entity.type in ("text_link", "url") for entity in entities)
     combined_text = get_window_text(message.chat.id, message.from_user.id, text)
 
-    if check_spam(text) or check_spam(combined_text) or hidden_link:
+    # 1) Сначала жёстко проверяем спам, #, @, ссылки и склейку сообщений
+    if check_spam(text, entities) or check_spam(combined_text):
         user = message.from_user
         chat_title = html.escape(message.chat.title or "Без названия")
         user_name = html.escape(user.full_name)
         username_str = f"@{user.username}" if user.username else "нет username"
-        logged_text = combined_text if check_spam(combined_text) and not check_spam(text) else text
+        logged_text = combined_text if check_spam(combined_text) and not check_spam(text, entities) else text
         safe_text = html.escape(logged_text)
 
         try:
-            # Удаляем спам-сообщение нарушителя
             await message.delete()
-
-            # Баним нарушителя
             await bot.ban_chat_member(
                 chat_id=message.chat.id,
                 user_id=user.id,
             )
-
-            # Очищаем историю пользователя после бана
             user_history.pop((message.chat.id, user.id), None)
 
-            # Отправляем лог тебе в личку
             if ADMIN_ID:
                 try:
                     await bot.send_message(
@@ -752,7 +746,6 @@ async def anti_spam(message: Message):
                 except Exception as log_error:
                     print("Не удалось отправить лог админу:", log_error)
 
-            # Временное уведомление в группу (удалится через DELETE_NOTICE_DELAY сек)
             notice = await message.answer(
                 "🚫 РЕКЛАМА ЗАПРЕЩЕНА!\n\n"
                 f"Пользователь {user.full_name} "
@@ -764,6 +757,16 @@ async def anti_spam(message: Message):
 
         except Exception as error:
             print("Ошибка:", error)
+        return
+
+    # 2) Только если это точно не спам — проверяем, отзыв ли это
+    if is_review(text, entities):
+        add_review_count(1)
+        thanks_msg = await message.answer("Спасибо за отзыв!\n\nSIMStore24Bot ❤️")
+        asyncio.create_task(
+            delete_later(message.chat.id, thanks_msg.message_id, DELETE_NOTICE_DELAY)
+        )
+        return
 
 
 async def main():
